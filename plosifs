@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""
+plosifs - Analyze audio files for plosive issues.
+
+Checks for volume spikes that indicate problematic plosives (P, B, T sounds)
+that could cause issues in podcast/voice recordings.
+"""
+
+import argparse
+import subprocess
+import sys
+import shutil
+from pathlib import Path
+
+
+def check_dependencies():
+    """Check that ffmpeg is available."""
+    if not shutil.which("ffmpeg"):
+        print("Error: ffmpeg is required but not found in PATH", file=sys.stderr)
+        sys.exit(1)
+
+
+def get_volume_stats(audio_path: str) -> dict:
+    """Get overall volume statistics using ffmpeg volumedetect."""
+    cmd = [
+        "ffmpeg", "-i", audio_path,
+        "-af", "volumedetect",
+        "-f", "null", "-"
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    output = result.stderr
+
+    stats = {}
+    for line in output.split("\n"):
+        if "mean_volume:" in line:
+            stats["mean"] = float(line.split("mean_volume:")[1].strip().replace(" dB", ""))
+        elif "max_volume:" in line:
+            stats["max"] = float(line.split("max_volume:")[1].strip().replace(" dB", ""))
+        elif "histogram_0db:" in line:
+            stats["clipped_samples"] = int(line.split(":")[1].strip())
+
+    return stats
+
+
+def get_peak_frames(audio_path: str, threshold: float = -10.0) -> list:
+    """Get frames where peaks exceed threshold."""
+    cmd = [
+        "ffmpeg", "-i", audio_path,
+        "-af", "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.Peak_level",
+        "-f", "null", "-"
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    output = result.stderr
+
+    peaks = []
+    current_pts = None
+
+    for line in output.split("\n"):
+        if "frame:" in line:
+            # Extract pts from frame line
+            parts = line.split()
+            for i, p in enumerate(parts):
+                if p.startswith("pts:"):
+                    current_pts = int(p.split(":")[1])
+                    break
+        elif "Peak_level=" in line and current_pts is not None:
+            level = float(line.split("=")[1])
+            if level > threshold:
+                peaks.append({"pts": current_pts, "level": level})
+
+    return peaks
+
+
+def get_sample_rate(audio_path: str) -> int:
+    """Get sample rate of audio file."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=sample_rate",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        audio_path
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    return int(result.stdout.strip())
+
+
+def transcribe(audio_path: str) -> str | None:
+    """Attempt to transcribe audio using mlx_whisper if available."""
+    if not shutil.which("mlx_whisper"):
+        return None
+
+    cmd = ["mlx_whisper", audio_path, "--output-format", "txt"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+
+    # Extract transcript from output
+    lines = []
+    for line in result.stdout.split("\n"):
+        if line.startswith("[") and "-->" in line:
+            # Extract text after timestamp
+            text = line.split("]", 1)[1].strip() if "]" in line else ""
+            if text:
+                lines.append(text)
+
+    return " ".join(lines) if lines else None
+
+
+def analyze(audio_path: str, threshold: float = -10.0, transcribe_audio: bool = False):
+    """Analyze an audio file for plosive issues."""
+    path = Path(audio_path)
+    if not path.exists():
+        print(f"Error: File not found: {audio_path}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Analyzing: {path.name}")
+    print("=" * 50)
+
+    # Get stats
+    stats = get_volume_stats(audio_path)
+    peaks = get_peak_frames(audio_path, threshold)
+    sample_rate = get_sample_rate(audio_path)
+
+    # Volume summary
+    print("\nVolume Statistics:")
+    print(f"  Mean volume:  {stats.get('mean', 'N/A'):.1f} dB")
+    print(f"  Max volume:   {stats.get('max', 'N/A'):.1f} dB")
+
+    clipped = stats.get('clipped_samples', 0)
+    if clipped > 0:
+        print(f"  Clipped samples: {clipped} (PROBLEM)")
+    else:
+        print(f"  Clipped samples: 0")
+
+    # Assessment
+    max_vol = stats.get('max', -100)
+    print("\nAssessment:")
+    if max_vol >= 0:
+        print("  SEVERE - Audio is clipping. Plosives are causing distortion.")
+    elif max_vol > -6:
+        print("  WARNING - Very little headroom. Plosives may clip in louder takes.")
+    elif max_vol > -10:
+        print("  OK - Acceptable headroom, but plosives are still the loudest peaks.")
+    else:
+        print("  GOOD - Plenty of headroom. Plosives well controlled.")
+
+    # Peak details
+    if peaks:
+        print(f"\nLoudest moments (>{threshold:.0f} dB):")
+        for peak in sorted(peaks, key=lambda x: x['level'], reverse=True)[:10]:
+            time_sec = peak['pts'] / sample_rate
+            print(f"  {time_sec:6.2f}s: {peak['level']:6.1f} dB")
+
+    # Transcription
+    if transcribe_audio:
+        print("\nTranscribing...")
+        transcript = transcribe(audio_path)
+        if transcript:
+            print(f"\nTranscript:\n  {transcript}")
+        else:
+            print("\n  (mlx_whisper not available or transcription failed)")
+
+    print()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Analyze audio files for plosive issues.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  plosifs recording.m4a
+  plosifs --transcribe recording.wav
+  plosifs -t -15 quiet-recording.mp3
+        """
+    )
+    parser.add_argument("audio_file", help="Audio file to analyze")
+    parser.add_argument(
+        "-t", "--threshold",
+        type=float,
+        default=-10.0,
+        help="dB threshold for reporting peaks (default: -10)"
+    )
+    parser.add_argument(
+        "--transcribe",
+        action="store_true",
+        help="Transcribe audio using mlx_whisper (if available)"
+    )
+
+    args = parser.parse_args()
+
+    check_dependencies()
+    analyze(args.audio_file, args.threshold, args.transcribe)
+
+
+if __name__ == "__main__":
+    main()
